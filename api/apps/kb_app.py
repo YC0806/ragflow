@@ -48,10 +48,45 @@ from api.apps import login_required, current_user
 @login_required
 @validate_request("name")
 async def create():
+    """Create a knowledge base.
+
+    Request body:
+        name: KB name (required)
+        tenant_id: Target tenant ID (optional, defaults to user's personal tenant)
+        parser_id: Parser ID (optional)
+        permission: "me" or "team" (optional, defaults to "me")
+    """
     req = await request_json()
+
+    # Get target tenant_id (default to user's personal tenant for backward compatibility)
+    target_tenant_id = req.pop("tenant_id", None) or current_user.id
+
+    # If target tenant is not user's personal tenant, verify user is a member
+    if target_tenant_id != current_user.id:
+        user_tenants = UserTenantService.query(
+            user_id=current_user.id,
+            tenant_id=target_tenant_id,
+            status=StatusEnum.VALID.value
+        )
+        if not user_tenants:
+            return get_json_result(
+                data=False,
+                message='You are not a member of this tenant.',
+                code=RetCode.AUTHENTICATION_ERROR
+            )
+
+        # Check if user's role allows creating KB (OWNER, ADMIN, NORMAL can create)
+        user_role = user_tenants[0].role
+        if user_role == UserTenantRole.INVITE:
+            return get_json_result(
+                data=False,
+                message='Please accept the invitation first.',
+                code=RetCode.AUTHENTICATION_ERROR
+            )
+
     e, res = KnowledgebaseService.create_with_name(
         name = req.pop("name", None),
-        tenant_id = current_user.id,
+        tenant_id = target_tenant_id,
         parser_id = req.pop("parser_id", None),
         **req
     )
@@ -60,9 +95,12 @@ async def create():
         return res
 
     try:
+        # Set created_by to current user
+        res["created_by"] = current_user.id
+
         if not KnowledgebaseService.save(**res):
             return get_data_error_result()
-        return get_json_result(data={"kb_id":res["id"]})
+        return get_json_result(data={"kb_id":res["id"], "tenant_id": target_tenant_id})
     except Exception as e:
         return server_error_response(e)
 
@@ -168,9 +206,45 @@ def detail():
         return server_error_response(e)
 
 
+@manager.route('/available_tenants', methods=['GET'])  # noqa: F821
+@login_required
+def available_tenants():
+    """Get list of tenants where user can create knowledge bases."""
+    try:
+        # Get user's personal tenant (always available)
+        result = [{
+            "tenant_id": current_user.id,
+            "tenant_name": "Personal",
+            "is_personal": True,
+            "role": UserTenantRole.OWNER
+        }]
+
+        # Get tenants where user is a member (OWNER, ADMIN, or NORMAL)
+        user_tenants = UserTenantService.query(user_id=current_user.id, status=StatusEnum.VALID.value)
+        for ut in user_tenants:
+            # Skip personal tenant (already added) and invitation-only status
+            if ut.tenant_id == current_user.id or ut.role == UserTenantRole.INVITE:
+                continue
+
+            # Get tenant info
+            e, tenant = TenantService.get_by_id(ut.tenant_id)
+            if e:
+                result.append({
+                    "tenant_id": ut.tenant_id,
+                    "tenant_name": tenant.name,
+                    "is_personal": False,
+                    "role": ut.role
+                })
+
+        return get_json_result(data=result)
+    except Exception as e:
+        return server_error_response(e)
+
+
 @manager.route('/list', methods=['POST'])  # noqa: F821
 @login_required
 async def list_kbs():
+    """List knowledge bases across all accessible tenants."""
     args = request.args
     keywords = args.get("keywords", "")
     page_number = int(args.get("page", 0))
@@ -184,10 +258,24 @@ async def list_kbs():
 
     req = await request_json()
     owner_ids = req.get("owner_ids", [])
+    tenant_filter = req.get("tenant_id", None)  # Optional: filter by specific tenant
+
     try:
         if not owner_ids:
+            # Get all tenants user has access to
             tenants = TenantService.get_joined_tenants_by_user_id(current_user.id)
             tenants = [m["tenant_id"] for m in tenants]
+
+            # Apply tenant filter if specified
+            if tenant_filter:
+                if tenant_filter not in tenants:
+                    return get_json_result(
+                        data=False,
+                        message='You are not a member of this tenant.',
+                        code=RetCode.AUTHENTICATION_ERROR
+                    )
+                tenants = [tenant_filter]
+
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, page_number,
                 items_per_page, orderby, desc, keywords, parser_id)
@@ -200,6 +288,20 @@ async def list_kbs():
             total = len(kbs)
             if page_number and items_per_page:
                 kbs = kbs[(page_number-1)*items_per_page:page_number*items_per_page]
+
+        # Add tenant name to each KB
+        tenant_names = {}
+        for kb in kbs:
+            tid = kb.get("tenant_id")
+            if tid and tid not in tenant_names:
+                if tid == current_user.id:
+                    tenant_names[tid] = "Personal"
+                else:
+                    e, tenant = TenantService.get_by_id(tid)
+                    tenant_names[tid] = tenant.name if e else "Unknown"
+            if tid:
+                kb["tenant_name"] = tenant_names.get(tid, "Unknown")
+
         return get_json_result(data={"kbs": kbs, "total": total})
     except Exception as e:
         return server_error_response(e)
